@@ -11,7 +11,8 @@ export interface NavItem {
     | "UserCircle"
     | "Users"
     | "Settings"
-    | "Activity";
+    | "Activity"
+    | "Terminal";
 }
 
 export function getNavigationItems(role: RoleSlug): {
@@ -22,6 +23,7 @@ export function getNavigationItems(role: RoleSlug): {
     { href: "/dashboard", label: "ภาพรวมระบบ", icon: "LayoutDashboard" },
     { href: "/ideas", label: "ข้อเสนอทั้งหมด", icon: "Lightbulb" },
     { href: "/my-ideas", label: "ข้อเสนอของฉัน", icon: "FolderHeart" },
+    { href: "/fivem-logs", label: "FiveM Logs", icon: "Terminal" },
     { href: "/notifications", label: "การแจ้งเตือน", icon: "Bell" },
     { href: "/profile", label: "โปรไฟล์", icon: "UserCircle" },
   ];

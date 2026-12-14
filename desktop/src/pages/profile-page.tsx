@@ -1,7 +1,11 @@
-import React, { useState } from "react";
-import { KeyRound, Save } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { Camera, KeyRound, Loader2, Save, Trash2 } from "lucide-react";
 import { useApp } from "@/context/app-context";
-import { changeOwnPassword, updateOwnProfile } from "@/lib/api";
+import {
+  changeOwnPassword,
+  updateOwnProfile,
+  uploadImageToStorage,
+} from "@/lib/api";
 import { Button, Card, RoleBadge, UserAvatar, useToast } from "@/components/ui";
 
 export function ProfilePage() {
@@ -11,12 +15,56 @@ export function ProfilePage() {
   const [displayName, setDisplayName] = useState(user?.display_name ?? "");
   const [username, setUsername] = useState(user?.username ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
 
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [savingPw, setSavingPw] = useState(false);
 
   if (!user) return null;
+
+  const handleAvatarFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      pushToast({ variant: "error", title: "ไฟล์รูปต้องมีขนาดไม่เกิน 5 MB" });
+      return;
+    }
+    setUploadingAvatar(true);
+    try {
+      const uploaded = await uploadImageToStorage(file, "avatars", user.id);
+      await updateOwnProfile(user.id, { avatar_url: uploaded.storage_key });
+      await refreshUser();
+      pushToast({ variant: "success", title: "อัปเดตรูปโปรไฟล์เรียบร้อยแล้ว" });
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "อัปโหลดรูปไม่สำเร็จ",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setUploadingAvatar(true);
+    try {
+      await updateOwnProfile(user.id, { avatar_url: null });
+      await refreshUser();
+      pushToast({ variant: "success", title: "ลบรูปโปรไฟล์แล้ว" });
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "ลบรูปไม่สำเร็จ",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,21 +133,57 @@ export function ProfilePage() {
       )}
 
       <Card className="p-6 space-y-5">
-        <div className="flex items-center gap-4">
-          <UserAvatar
-            name={user.display_name}
-            avatarUrl={user.avatar_url}
-            size="lg"
-            online
-          />
-          <div>
-            <p className="text-base font-semibold text-[#1D1D1F]">
-              {user.display_name}
-            </p>
-            <p className="text-xs text-[#86868B]">{user.email}</p>
-            <div className="mt-1.5">
-              <RoleBadge role={user.role} />
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <UserAvatar
+              name={user.display_name}
+              avatarUrl={user.avatar_url}
+              size="lg"
+              online
+            />
+            <div>
+              <p className="text-base font-semibold text-[#1D1D1F]">
+                {user.display_name}
+              </p>
+              <p className="text-xs text-[#86868B]">{user.email}</p>
+              <div className="mt-1.5">
+                <RoleBadge role={user.role} />
+              </div>
             </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              onChange={(e) => void handleAvatarFile(e)}
+              className="hidden"
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={uploadingAvatar}
+              onClick={() => avatarInputRef.current?.click()}
+            >
+              {uploadingAvatar ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Camera className="h-3.5 w-3.5" />
+              )}
+              เปลี่ยนรูปโปรไฟล์
+            </Button>
+            {user.avatar_url && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={uploadingAvatar}
+                onClick={() => void handleRemoveAvatar()}
+                className="text-[#FF3B30] hover:bg-[#FF3B30]/10"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> ลบรูป
+              </Button>
+            )}
           </div>
         </div>
 

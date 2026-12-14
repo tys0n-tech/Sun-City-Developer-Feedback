@@ -12,6 +12,7 @@ import {
   LogOut,
   Plus,
   Settings,
+  Terminal,
   UserCircle,
   Users,
 } from "lucide-react";
@@ -32,6 +33,7 @@ const ICON_MAP: Record<NavItem["icon"], React.ComponentType<{ className?: string
   Users,
   Settings,
   Activity,
+  Terminal,
 };
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
