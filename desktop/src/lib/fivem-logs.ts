@@ -94,12 +94,7 @@ export const FIVEM_LOG_LEVEL_META: Record<
 };
 
 export function buildChannelWebhookUrl(webhookToken: string): string {
-  const baseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.replace(
-    /\/+$/,
-    "",
-  );
-  if (!baseUrl) return `https://<PROJECT_REF>.supabase.co/functions/v1/fivem-log-ingest?token=${webhookToken}`;
-  return `${baseUrl}/functions/v1/fivem-log-ingest?token=${webhookToken}`;
+  return `https://suncity.kaeosopha.com/api/w/${webhookToken}`;
 }
 
 function getTimeframeIso(tf: FiveMLogTimeframe): string | null {
