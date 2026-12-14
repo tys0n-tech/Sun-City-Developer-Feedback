@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   ChevronDown,
@@ -431,13 +432,40 @@ function LogEntryCard({
 export function FiveMLogsPage() {
   const { user } = useApp();
   const { pushToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const canManageChannels =
     user?.role === "super_admin" || user?.role === "developer";
 
-  // 3-Level Drill-Down Navigation State
-  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
-  const [selectedPlayerKey, setSelectedPlayerKey] = useState<string | null>(null);
+  // 3-Level Drill-Down Navigation synced with URL history (fixes Back/Forward buttons!)
+  const selectedChannelId = searchParams.get("channel") || null;
+  const selectedPlayerKey = searchParams.get("player") || null;
+
+  const setSelectedChannelId = useCallback(
+    (nextId: string | null) => {
+      if (!nextId) {
+        setSearchParams({});
+      } else {
+        setSearchParams({ channel: nextId });
+      }
+    },
+    [setSearchParams],
+  );
+
+  const setSelectedPlayerKey = useCallback(
+    (nextPlayer: string | null) => {
+      const ch = searchParams.get("channel");
+      if (!ch) {
+        setSearchParams({});
+      } else if (!nextPlayer) {
+        setSearchParams({ channel: ch });
+      } else {
+        setSearchParams({ channel: ch, player: nextPlayer });
+      }
+    },
+    [searchParams, setSearchParams],
+  );
+
   const [channelViewTab, setChannelViewTab] = useState<"players" | "all">("players");
 
   // Data state (SWR cached)
@@ -662,7 +690,6 @@ export function FiveMLogsPage() {
       await deleteFiveMLogChannel(ch.id);
       if (selectedChannelId === ch.id) {
         setSelectedChannelId(null);
-        setSelectedPlayerKey(null);
       }
       pushToast({ variant: "success", title: `ลบห้อง "${ch.name}" แล้ว` });
       void loadAll(true);
@@ -703,7 +730,6 @@ export function FiveMLogsPage() {
               type="button"
               onClick={() => {
                 setSelectedChannelId(null);
-                setSelectedPlayerKey(null);
                 setQ("");
               }}
               className="hover:text-[#18181B] cursor-pointer"
@@ -860,7 +886,6 @@ export function FiveMLogsPage() {
                   interactive
                   onClick={() => {
                     setSelectedChannelId(ch.id);
-                    setSelectedPlayerKey(null);
                     setChannelViewTab("players");
                     setQ("");
                   }}
