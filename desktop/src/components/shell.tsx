@@ -10,6 +10,7 @@ import {
   Minimize2,
   Plus,
   Settings,
+  Terminal,
   Trophy,
   UserCircle,
   Users,
@@ -22,6 +23,7 @@ import { RoleBadge, UserAvatar } from "@/components/ui";
 import { hideToTray, isTauriRuntime } from "@/lib/tauri";
 import { fetchWithSWR } from "@/lib/cache";
 import { fetchLeaderboardRawData } from "@/lib/leaderboard";
+import { fetchFiveMLogs } from "@/lib/fivem-logs";
 import { fetchDashboardData, fetchIdeas } from "@/lib/api";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -45,6 +47,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     { href: "/my-ideas", label: "ข้อเสนอของฉัน", icon: FolderHeart },
     { href: "/notifications", label: "การแจ้งเตือน", icon: Bell },
     { href: "/profile", label: "โปรไฟล์", icon: UserCircle },
+  ];
+
+  const serverTools = [
+    { href: "/fivem-logs", label: "FiveM Logs", icon: Terminal },
   ];
 
   const admin =
@@ -79,6 +85,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         void fetchWithSWR(`dashboard:${user.id}`, () => fetchDashboardData(user), 15_000).catch(() => {});
       } else if (item.href === "/ideas" || item.href === "/my-ideas") {
         void fetchWithSWR(`ideas:all:${user.id}`, () => fetchIdeas(user, { scope: "all" }), 15_000).catch(() => {});
+      } else if (item.href === "/fivem-logs") {
+        void fetchWithSWR("fivem-logs:::7d", () => fetchFiveMLogs({ timeframe: "7d", limit: 300 }), 10_000).catch(() => {});
       }
     };
 
@@ -125,6 +133,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 pt-1 pb-3">
           <div className="space-y-0.5">{primary.map(renderLink)}</div>
+
+          <div className="pt-1">
+            <div className="mx-2 mb-2 h-px bg-black/[0.06]" />
+            <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[#A1A1AA]">
+              FiveM Server
+            </p>
+            <div className="space-y-0.5">{serverTools.map(renderLink)}</div>
+          </div>
 
           {admin.length > 0 && (
             <div className="pt-2">
