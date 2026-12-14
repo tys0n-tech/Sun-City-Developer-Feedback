@@ -19,6 +19,8 @@ interface DiscordEmbed {
   fields?: DiscordField[];
   footer?: { text?: string };
   author?: { name?: string };
+  image?: { url?: string };
+  thumbnail?: { url?: string };
   timestamp?: string;
 }
 
@@ -150,12 +152,22 @@ function parseIncomingItem(
       }
     }
 
-    const fullText = `${title ?? ""}\n${desc ?? ""}\n${content ?? ""}`;
+    const fullText = `${title ?? ""}\n${desc ?? ""}\n${content ?? ""}\n${fields.map((f) => `${f.name ?? ""}: ${f.value ?? ""}`).join("\n")}`;
+    const identifiers: Record<string, string> = {};
+    const idMatches = fullText.matchAll(
+      /\b(license2?|steam|discord|fivem|char\d+):([a-zA-Z0-9_:-]+)\b/gi,
+    );
+    for (const m of idMatches) {
+      const k = m[1].toLowerCase();
+      if (!identifiers[k]) identifiers[k] = `${k}:${m[2]}`;
+    }
     if (!playerLicense) {
-      const m = fullText.match(
-        /\b((?:license2?|steam|discord|fivem|char\d+):[a-zA-Z0-9_:-]+)\b/i,
-      );
-      if (m?.[1]) playerLicense = m[1].slice(0, 128);
+      playerLicense =
+        identifiers.license2 ||
+        identifiers.license ||
+        identifiers.steam ||
+        identifiers.discord ||
+        null;
     }
     if (!playerName && embed?.author?.name) {
       playerName = stripMarkdown(embed.author.name).slice(0, 128);
@@ -169,6 +181,9 @@ function parseIncomingItem(
     if (!playerName && typeof item.username === "string" && item.username.trim()) {
       playerName = item.username.trim().slice(0, 128);
     }
+
+    const imageUrl = sanitizeStr(embed?.image?.url, 1000);
+    const thumbnailUrl = sanitizeStr(embed?.thumbnail?.url, 1000);
 
     const row: Record<string, unknown> = {
       channel_id: channel.id,
@@ -189,6 +204,9 @@ function parseIncomingItem(
         embed_title: title,
         embed_description: desc,
         embed_color: embed?.color ?? null,
+        image_url: imageUrl,
+        thumbnail_url: thumbnailUrl,
+        identifiers,
         fields,
         footer: embed?.footer?.text ?? null,
       },

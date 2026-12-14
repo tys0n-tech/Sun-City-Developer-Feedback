@@ -289,8 +289,14 @@ export async function sendTestLogToChannel(
     metadata: {
       discord_webhook: true,
       embed_title: `ทดสอบห้อง ${channel.name}`,
+      identifiers: {
+        license: `license:test_${user.username}`,
+        steam: `steam:110000100000001`,
+        discord: `discord:100000000000000001`,
+      },
       fields: [
         { name: "ผู้เล่น", value: user.display_name, inline: true },
+        { name: "Server ID", value: "1", inline: true },
         { name: "ห้อง Log", value: channel.name, inline: true },
         { name: "สถานะ", value: "เชื่อมต่อ Webhook สำเร็จ", inline: false },
       ],

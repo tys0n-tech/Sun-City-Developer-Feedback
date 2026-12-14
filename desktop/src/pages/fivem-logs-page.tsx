@@ -3,15 +3,19 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Code2,
   Copy,
   FlaskConical,
   FolderPlus,
+  Image as ImageIcon,
   Link2,
   ListFilter,
   Plus,
   Radio,
   RefreshCw,
   Search,
+  Server,
   Shield,
   Terminal,
   Trash2,
@@ -38,9 +42,9 @@ import {
   type FiveMLogRow,
   type FiveMLogTimeframe,
 } from "@/lib/fivem-logs";
-import { Button, Card, EmptyState, Modal, Skeleton, useToast } from "@/components/ui";
+import { Button, Card, EmptyState, ImageLightbox, Modal, Skeleton, useToast } from "@/components/ui";
 import { AppleSelect } from "@/components/select";
-import { formatDateTimeTh, formatRelativeTimeTh } from "@/lib/format";
+import { formatRelativeTimeTh } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
 const TIMEFRAME_OPTIONS: Array<{ value: FiveMLogTimeframe; label: string }> = [
@@ -58,29 +62,133 @@ const ANTI_DUMP_PROMPT = `ช่วยแก้ไขระบบ Log ของ�
 4. รูปแบบ Payload ใช้ Discord Webhook JSON (embeds + fields) ได้เหมือนเดิม โดยบังคับให้มี field แสดง "ผู้เล่น", "ID", และ "License" เสมอ เพื่อให้ Sun City Desktop จัดกลุ่มตามรายชื่อผู้เล่นในแต่ละ Card ได้แม่นยำ
 5. รวมศูนย์การส่งผ่าน exports['suncity_logs']:SendWebhook('<slug>', payload) ใน resource suncity_logs (server_only 'yes') ซึ่งตัว Dump ฝั่ง Client ไม่สามารถดึงซอร์สโค้ดหรือ Webhook URL ออกไปได้`;
 
+const META_LABELS: Record<string, string> = {
+  amount: "จำนวนเงิน",
+  account: "บัญชี",
+  item: "ไอเทม",
+  count: "จำนวน",
+  weapon: "อาวุธ",
+  distance: "ระยะห่าง",
+  reason: "เหตุผล",
+  coords: "พิกัด",
+  zone: "พื้นที่",
+  plate: "ทะเบียนรถ",
+  model: "รุ่นรถ",
+  job: "อาชีพ",
+  source: "แหล่งที่มา",
+  footer: "สคริปต์ / Footer",
+  username: "ชื่อผู้ส่ง Webhook",
+  embed_title: "หัวข้อ",
+  embed_description: "รายละเอียดเพิ่มเติม",
+};
+
+const HIDDEN_META_KEYS = new Set([
+  "discord_webhook",
+  "embed_color",
+  "fields",
+  "identifiers",
+  "image_url",
+  "thumbnail_url",
+]);
+
+function formatExactTimeTh(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("th-TH", {
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 function LogEntryCard({
   log,
   expanded,
   onToggle,
   onCopy,
+  onOpenImage,
 }: {
   log: FiveMLogRow;
   expanded: boolean;
   onToggle: () => void;
   onCopy: (text: string, label: string) => void;
+  onOpenImage: (url: string, title: string) => void;
 }) {
+  const [showRawJson, setShowRawJson] = useState(false);
+
   const lvl =
     FIVEM_LOG_LEVEL_META[log.level as FiveMLogLevel] ?? FIVEM_LOG_LEVEL_META.info;
-  const embedFields = Array.isArray(log.metadata?.fields)
-    ? (log.metadata.fields as Array<{ name?: string; value?: string; inline?: boolean }>)
+  const meta = (log.metadata ?? {}) as Record<string, unknown>;
+  const embedFields = Array.isArray(meta.fields)
+    ? (meta.fields as Array<{ name?: string; value?: string; inline?: boolean }>)
     : [];
+  const identifiers =
+    meta.identifiers && typeof meta.identifiers === "object" && !Array.isArray(meta.identifiers)
+      ? (meta.identifiers as Record<string, string>)
+      : {};
+  const imageUrl =
+    typeof meta.image_url === "string" && meta.image_url
+      ? meta.image_url
+      : typeof meta.thumbnail_url === "string" && meta.thumbnail_url
+        ? meta.thumbnail_url
+        : null;
+
+  // Build extra human-readable metadata pairs (excluding internal/duplicate keys)
+  const extraMetaRows = Object.entries(meta)
+    .filter(([k, v]) => !HIDDEN_META_KEYS.has(k) && v !== null && v !== undefined && String(v).trim() !== "")
+    .map(([k, v]) => ({
+      label: META_LABELS[k] || k,
+      value: typeof v === "object" ? JSON.stringify(v) : String(v),
+    }));
+
+  // Combine all identifiers (from metadata.identifiers + player_license)
+  const identifierEntries: Array<{ key: string; value: string }> = [];
+  for (const [k, v] of Object.entries(identifiers)) {
+    if (v) identifierEntries.push({ key: k.toUpperCase(), value: String(v) });
+  }
+  if (
+    log.player_license &&
+    !identifierEntries.some((x) => x.value === log.player_license)
+  ) {
+    identifierEntries.unshift({ key: "LICENSE", value: log.player_license });
+  }
+
+  const accentColor =
+    log.level === "critical" || log.level === "error"
+      ? "#EF4444"
+      : log.level === "warn"
+        ? "#F59E0B"
+        : "#007AFF";
+
+  const buildSummaryText = () => {
+    const lines = [
+      `[${lvl.label}] ${log.action} (${formatExactTimeTh(log.created_at)})`,
+      `รายละเอียด: ${log.message}`,
+      log.player_name
+        ? `ผู้เล่น: ${log.player_name}${log.player_id ? ` [ID: ${log.player_id}]` : ""}`
+        : null,
+      log.target_name ? `เป้าหมาย: ${log.target_name}` : null,
+      log.player_license ? `License: ${log.player_license}` : null,
+      ...embedFields.map((f) => `${f.name ?? "-"}: ${f.value ?? "-"}`),
+    ].filter(Boolean);
+    return lines.join("\n");
+  };
 
   return (
-    <div className="perf-card bg-white">
+    <div className="perf-card relative bg-white">
+      {/* Subtle left severity bar */}
+      <div
+        className="absolute bottom-0 left-0 top-0 w-[3px]"
+        style={{ backgroundColor: accentColor }}
+      />
+
       <button
         type="button"
         onClick={onToggle}
-        className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-[#FAFAFB] cursor-pointer"
+        className="flex w-full items-start gap-3 py-3.5 pl-4 pr-4 text-left transition-colors hover:bg-[#FAFAFB] cursor-pointer"
       >
         <span className="mt-1 text-[#A1A1AA]">
           {expanded ? (
@@ -101,7 +209,7 @@ function LogEntryCard({
             >
               {lvl.label}
             </span>
-            <span className="font-mono text-[11px] font-semibold text-[#52525B]">
+            <span className="text-[12px] font-semibold text-[#18181B]">
               {log.action}
             </span>
             {log.resource_name && (
@@ -109,32 +217,19 @@ function LogEntryCard({
                 {log.resource_name}
               </span>
             )}
+            {imageUrl && (
+              <span className="inline-flex items-center gap-1 rounded bg-[#007AFF]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#0066D6]">
+                <ImageIcon className="h-3 w-3" /> มีรูปภาพ
+              </span>
+            )}
           </div>
 
-          <p className="text-[13px] font-medium text-[#18181B] break-words">
+          <p className="text-[13px] font-medium leading-snug text-[#18181B] break-words">
             {log.message}
           </p>
 
-          {/* Render Discord Embed Fields cleanly when present */}
-          {embedFields.length > 0 && (
-            <div className="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-2 lg:grid-cols-3">
-              {embedFields.slice(0, 6).map((f, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-lg border border-black/[0.05] bg-[#FAFAFB] px-2.5 py-1.5"
-                >
-                  <p className="text-[10px] font-semibold text-[#71717A]">
-                    {f.name || "-"}
-                  </p>
-                  <p className="mt-0.5 truncate text-[11.5px] font-medium text-[#18181B]">
-                    {f.value || "-"}
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#71717A]">
+          {/* Compact summary chips */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#71717A]">
             {log.player_name && (
               <span>
                 ผู้เล่น:{" "}
@@ -152,52 +247,181 @@ function LogEntryCard({
                 </strong>
               </span>
             )}
-            {log.player_license && (
-              <span className="font-mono text-[10.5px] text-[#A1A1AA]">
-                {log.player_license}
+            {embedFields.slice(0, 3).map((f, i) => (
+              <span key={i} className="truncate max-w-[220px]">
+                {f.name}: <strong className="font-medium text-[#3F3F46]">{f.value}</strong>
               </span>
-            )}
+            ))}
           </div>
         </div>
 
         <div className="shrink-0 text-right">
-          <p className="text-[11px] font-medium text-[#52525B]">
+          <p className="text-[11px] font-semibold text-[#3F3F46]">
             {formatRelativeTimeTh(log.created_at)}
           </p>
           <p className="mt-0.5 font-mono text-[10px] text-[#A1A1AA]">
-            {formatDateTimeTh(log.created_at)}
+            {formatExactTimeTh(log.created_at)}
           </p>
         </div>
       </button>
 
+      {/* Human-Friendly Detailed Inspector (NO ugly black JSON by default!) */}
       {expanded && (
-        <div className="border-t border-[#F4F4F5] bg-[#FAFAFB] px-10 py-3 space-y-2 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-3 text-[11px] text-[#52525B]">
-              <span>
-                <strong>Server:</strong> {log.server_name}
-              </span>
-              {log.player_license && (
+        <div className="border-t border-[#F4F4F5] bg-[#FAFAFB] px-5 py-4 pl-10 space-y-4 text-xs">
+          {/* 1. Player & Identifiers Section */}
+          <div className="rounded-[12px] border border-black/[0.06] bg-white p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[#71717A]">
+                ข้อมูลผู้เล่น &amp; ตัวตน (Identifiers)
+              </p>
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => onCopy(log.player_license!, "License")}
-                  className="inline-flex items-center gap-1 font-mono text-[#007AFF] hover:underline cursor-pointer"
+                  onClick={() => onCopy(buildSummaryText(), "สรุป Log")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-[#FAFAFB] px-2.5 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] cursor-pointer"
                 >
-                  <Copy className="h-3 w-3" /> {log.player_license}
+                  <Copy className="h-3 w-3" /> คัดลอกสรุป
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setShowRawJson((p) => !p)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B] cursor-pointer"
+                >
+                  <Code2 className="h-3 w-3" /> {showRawJson ? "ซ่อน JSON" : "JSON"}
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => onCopy(JSON.stringify(log, null, 2), "JSON Log")}
-              className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] cursor-pointer"
-            >
-              <Copy className="h-3 w-3" /> คัดลอก JSON
-            </button>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-lg bg-[#FAFAFB] px-3 py-2">
+                <p className="text-[10px] text-[#71717A]">ผู้เล่น (Source)</p>
+                <p className="mt-0.5 font-semibold text-[#18181B]">
+                  {log.player_name || "System"}
+                  {log.player_id ? ` (ID: ${log.player_id})` : ""}
+                </p>
+              </div>
+              {log.target_name && (
+                <div className="rounded-lg bg-[#FAFAFB] px-3 py-2">
+                  <p className="text-[10px] text-[#71717A]">เป้าหมาย (Target)</p>
+                  <p className="mt-0.5 font-semibold text-[#18181B]">
+                    {log.target_name}
+                    {log.target_id ? ` (ID: ${log.target_id})` : ""}
+                  </p>
+                </div>
+              )}
+              <div className="rounded-lg bg-[#FAFAFB] px-3 py-2">
+                <p className="text-[10px] text-[#71717A]">เวลาเกิดเหตุ</p>
+                <p className="mt-0.5 inline-flex items-center gap-1 font-medium text-[#18181B]">
+                  <Clock className="h-3 w-3 text-[#71717A]" />
+                  {formatExactTimeTh(log.created_at)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#FAFAFB] px-3 py-2">
+                <p className="text-[10px] text-[#71717A]">เซิฟเวอร์ / สคริปต์</p>
+                <p className="mt-0.5 inline-flex items-center gap-1 font-medium text-[#18181B]">
+                  <Server className="h-3 w-3 text-[#71717A]" />
+                  {log.server_name} · {log.resource_name || "webhook"}
+                </p>
+              </div>
+            </div>
+
+            {identifierEntries.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {identifierEntries.map((id) => (
+                  <button
+                    key={`${id.key}-${id.value}`}
+                    type="button"
+                    onClick={() => onCopy(id.value, id.key)}
+                    title="คลิกเพื่อคัดลอก"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.07] bg-[#F8F8FA] px-2.5 py-1 text-[11px] transition-colors hover:border-[#007AFF]/40 hover:bg-[#007AFF]/[0.06] cursor-pointer"
+                  >
+                    <span className="font-semibold text-[#52525B]">{id.key}</span>
+                    <span className="font-mono text-[#0066D6]">{id.value}</span>
+                    <Copy className="h-2.5 w-2.5 text-[#A1A1AA]" />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <pre className="max-h-60 overflow-auto rounded-[10px] bg-[#18181B] p-3 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
-            {JSON.stringify(log.metadata ?? {}, null, 2)}
-          </pre>
+
+          {/* 2. Structured Event Details (Discord Embed Fields + Extra Metadata) */}
+          {(embedFields.length > 0 || extraMetaRows.length > 0) && (
+            <div className="rounded-[12px] border border-black/[0.06] bg-white p-3.5 space-y-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[#71717A]">
+                รายละเอียดเหตุการณ์
+              </p>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {embedFields.map((f, idx) => (
+                  <div
+                    key={`field-${idx}`}
+                    className="rounded-lg border border-black/[0.05] bg-[#FAFAFB] px-3 py-2"
+                  >
+                    <p className="text-[10.5px] font-medium text-[#71717A]">
+                      {f.name || "-"}
+                    </p>
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-[12.5px] font-semibold text-[#18181B]">
+                      {f.value || "-"}
+                    </p>
+                  </div>
+                ))}
+                {extraMetaRows.map((m, idx) => (
+                  <div
+                    key={`meta-${idx}`}
+                    className="rounded-lg border border-black/[0.05] bg-[#FAFAFB] px-3 py-2"
+                  >
+                    <p className="text-[10.5px] font-medium text-[#71717A]">
+                      {m.label}
+                    </p>
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-[12.5px] font-semibold text-[#18181B]">
+                      {m.value}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 3. Embedded Screenshot / Image Preview */}
+          {imageUrl && (
+            <div className="rounded-[12px] border border-black/[0.06] bg-white p-3.5 space-y-2">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[#71717A]">
+                ภาพประกอบ / Screenshot
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenImage(imageUrl, log.action || "Screenshot")}
+                className="group relative overflow-hidden rounded-[10px] border border-black/[0.08] bg-[#F4F4F5] cursor-pointer"
+              >
+                <img
+                  src={imageUrl}
+                  alt={log.action}
+                  loading="lazy"
+                  className="max-h-64 w-auto object-contain transition-transform duration-150 group-hover:scale-[1.02]"
+                />
+              </button>
+            </div>
+          )}
+
+          {/* 4. Optional Raw JSON (Hidden by default — for Developers only) */}
+          {showRawJson && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#71717A]">
+                  ข้อมูลดิบ (Raw JSON)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCopy(JSON.stringify(log, null, 2), "JSON")}
+                  className="text-[11px] font-medium text-[#007AFF] hover:underline cursor-pointer"
+                >
+                  คัดลอก JSON
+                </button>
+              </div>
+              <pre className="max-h-56 overflow-auto rounded-[10px] bg-[#18181B] p-3 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
+                {JSON.stringify(log, null, 2)}
+              </pre>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -238,6 +462,7 @@ export function FiveMLogsPage() {
   // Modals
   const [createOpen, setCreateOpen] = useState(false);
   const [promptOpen, setPromptOpen] = useState(false);
+  const [previewImg, setPreviewImg] = useState<{ url: string; fileName: string } | null>(null);
   const [newName, setNewName] = useState("");
   const [newSlug, setNewSlug] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -895,6 +1120,9 @@ export function FiveMLogsPage() {
                     setExpandedId(expandedId === log.id ? null : log.id)
                   }
                   onCopy={copyText}
+                  onOpenImage={(url, title) =>
+                    setPreviewImg({ url, fileName: title })
+                  }
                 />
               ))}
             </Card>
@@ -1006,6 +1234,9 @@ export function FiveMLogsPage() {
                     setExpandedId(expandedId === log.id ? null : log.id)
                   }
                   onCopy={copyText}
+                  onOpenImage={(url, title) =>
+                    setPreviewImg({ url, fileName: title })
+                  }
                 />
               ))}
             </Card>
@@ -1126,6 +1357,12 @@ export function FiveMLogsPage() {
           </div>
         </div>
       </Modal>
+
+      <ImageLightbox
+        images={previewImg ? [previewImg] : []}
+        index={previewImg ? 0 : null}
+        onClose={() => setPreviewImg(null)}
+      />
     </div>
   );
 }
