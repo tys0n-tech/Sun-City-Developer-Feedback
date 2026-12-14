@@ -16,5 +16,6 @@ server_scripts {
 server_exports {
     'Log',
     'LogPlayer',
+    'SendWebhook',
     'Flush',
 }

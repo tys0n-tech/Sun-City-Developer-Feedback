@@ -23,7 +23,7 @@ import { RoleBadge, UserAvatar } from "@/components/ui";
 import { hideToTray, isTauriRuntime } from "@/lib/tauri";
 import { fetchWithSWR } from "@/lib/cache";
 import { fetchLeaderboardRawData } from "@/lib/leaderboard";
-import { fetchFiveMLogs } from "@/lib/fivem-logs";
+import { fetchFiveMLogChannels, fetchFiveMLogs } from "@/lib/fivem-logs";
 import { fetchDashboardData, fetchIdeas } from "@/lib/api";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -86,7 +86,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       } else if (item.href === "/ideas" || item.href === "/my-ideas") {
         void fetchWithSWR(`ideas:all:${user.id}`, () => fetchIdeas(user, { scope: "all" }), 15_000).catch(() => {});
       } else if (item.href === "/fivem-logs") {
-        void fetchWithSWR("fivem-logs:::7d", () => fetchFiveMLogs({ timeframe: "7d", limit: 300 }), 10_000).catch(() => {});
+        void fetchWithSWR("fivem-channels", fetchFiveMLogChannels, 15_000).catch(() => {});
+        void fetchWithSWR("fivem-logs:all", () => fetchFiveMLogs({ timeframe: "all", limit: 600 }), 10_000).catch(() => {});
       }
     };
 

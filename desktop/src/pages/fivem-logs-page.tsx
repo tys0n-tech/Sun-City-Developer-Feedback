@@ -1,29 +1,39 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
-  BookOpen,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
   Copy,
   FlaskConical,
-  Info,
+  FolderPlus,
+  Link2,
+  ListFilter,
+  Plus,
   Radio,
   RefreshCw,
   Search,
-  Server,
-  ShieldAlert,
+  Shield,
+  Terminal,
   Trash2,
+  User,
+  Users,
   X,
 } from "lucide-react";
 import { useApp } from "@/context/app-context";
 import { getSupabase } from "@/lib/supabase";
 import { fetchWithSWR, getCached, invalidateCache } from "@/lib/cache";
 import {
-  FIVEM_LOG_CATEGORIES,
+  CHANNEL_COLOR_SWATCHES,
   FIVEM_LOG_LEVEL_META,
+  buildChannelCardSummaries,
+  buildChannelWebhookUrl,
+  createFiveMLogChannel,
+  deleteFiveMLogChannel,
+  fetchFiveMLogChannels,
   fetchFiveMLogs,
-  pruneOldFiveMLogs,
-  sendTestFiveMLog,
+  groupChannelLogsByPlayer,
+  sendTestLogToChannel,
+  type FiveMLogChannel,
   type FiveMLogLevel,
   type FiveMLogRow,
   type FiveMLogTimeframe,
@@ -34,103 +44,258 @@ import { formatDateTimeTh, formatRelativeTimeTh } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
 const TIMEFRAME_OPTIONS: Array<{ value: FiveMLogTimeframe; label: string }> = [
-  { value: "1h", label: "1 ชม." },
   { value: "today", label: "วันนี้" },
   { value: "7d", label: "7 วัน" },
   { value: "30d", label: "30 วัน" },
   { value: "all", label: "ทั้งหมด" },
 ];
 
-const LUA_SNIPPET = `-- 1) เพิ่มใน server.cfg
-set suncity_log_url "https://<PROJECT_REF>.supabase.co/functions/v1/fivem-log-ingest"
-set suncity_log_key "your-secret-api-key"
-set suncity_server_name "Sun City RP"
-ensure suncity_logs
+const ANTI_DUMP_PROMPT = `ช่วยแก้ไขระบบ Log ของสคริปต์ FiveM นี้ให้ส่งเข้า Sun City Webhook (รูปแบบเดียวกับ Discord Webhook) และป้องกันการ Dump 100% ตามกฎต่อไปนี้:
 
--- 2) เรียกส่ง Log จากสคริปต์ใดก็ได้ในเซิฟเวอร์
-exports['suncity_logs']:Log({
-    category = 'economy', -- economy | inventory | combat | admin | connection | anticheat | vehicle | job | chat | error
-    level = 'info',       -- info | warn | error | critical
-    action = 'bank_transfer',
-    message = 'โอนเงิน $50,000 ให้ผู้เล่นอื่น',
-    source = src,
-    target = targetSrc,
-    metadata = { amount = 50000, account = 'bank' }
-})`;
+1. ย้ายโค้ดส่ง Log ทั้งหมดมาอยู่ฝั่ง Server เท่านั้น (server_scripts) ห้ามมี Webhook URL, API Key หรือ PerformHttpRequest อยู่ใน client_scripts, shared_scripts หรือ config.lua ที่ฝั่ง Client โหลดได้โดยเด็ดขาด
+2. ห้าม Hardcode ลิ้งค์ Webhook ลงในไฟล์ Lua โดยตรง ให้ดึงจาก server.cfg ด้วย GetConvar('suncity_wh_<ชื่อห้อง>', '') และใน server.cfg ใช้คำสั่ง set เท่านั้น ห้ามใช้ setr เพื่อไม่ให้ฝั่ง Client อ่านค่าได้ผ่าน Dumper
+3. หากมีการเรียกจากฝั่ง Client ให้ส่งผ่าน TriggerServerEvent โดยห้ามเชื่อชื่อผู้เล่น/จำนวนเงิน/ไอเทมที่ส่งมาจาก Client — ให้ใช้ local src = source แล้วดึงชื่อผู้เล่น (GetPlayerName(src)), License (GetPlayerIdentifiers(src)) และข้อมูลจริงจากฝั่ง Server เท่านั้น พร้อมใส่ Rate Limit กันสแปม
+4. รูปแบบ Payload ใช้ Discord Webhook JSON (embeds + fields) ได้เหมือนเดิม โดยบังคับให้มี field แสดง "ผู้เล่น", "ID", และ "License" เสมอ เพื่อให้ Sun City Desktop จัดกลุ่มตามรายชื่อผู้เล่นในแต่ละ Card ได้แม่นยำ
+5. รวมศูนย์การส่งผ่าน exports['suncity_logs']:SendWebhook('<slug>', payload) ใน resource suncity_logs (server_only 'yes') ซึ่งตัว Dump ฝั่ง Client ไม่สามารถดึงซอร์สโค้ดหรือ Webhook URL ออกไปได้`;
+
+function LogEntryCard({
+  log,
+  expanded,
+  onToggle,
+  onCopy,
+}: {
+  log: FiveMLogRow;
+  expanded: boolean;
+  onToggle: () => void;
+  onCopy: (text: string, label: string) => void;
+}) {
+  const lvl =
+    FIVEM_LOG_LEVEL_META[log.level as FiveMLogLevel] ?? FIVEM_LOG_LEVEL_META.info;
+  const embedFields = Array.isArray(log.metadata?.fields)
+    ? (log.metadata.fields as Array<{ name?: string; value?: string; inline?: boolean }>)
+    : [];
+
+  return (
+    <div className="perf-card bg-white">
+      <button
+        type="button"
+        onClick={onToggle}
+        className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-[#FAFAFB] cursor-pointer"
+      >
+        <span className="mt-1 text-[#A1A1AA]">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
+        </span>
+
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={cn(
+                "inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold tracking-wide",
+                lvl.bgClass,
+                lvl.textClass,
+              )}
+            >
+              {lvl.label}
+            </span>
+            <span className="font-mono text-[11px] font-semibold text-[#52525B]">
+              {log.action}
+            </span>
+            {log.resource_name && (
+              <span className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] text-[#71717A]">
+                {log.resource_name}
+              </span>
+            )}
+          </div>
+
+          <p className="text-[13px] font-medium text-[#18181B] break-words">
+            {log.message}
+          </p>
+
+          {/* Render Discord Embed Fields cleanly when present */}
+          {embedFields.length > 0 && (
+            <div className="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-2 lg:grid-cols-3">
+              {embedFields.slice(0, 6).map((f, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-lg border border-black/[0.05] bg-[#FAFAFB] px-2.5 py-1.5"
+                >
+                  <p className="text-[10px] font-semibold text-[#71717A]">
+                    {f.name || "-"}
+                  </p>
+                  <p className="mt-0.5 truncate text-[11.5px] font-medium text-[#18181B]">
+                    {f.value || "-"}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#71717A]">
+            {log.player_name && (
+              <span>
+                ผู้เล่น:{" "}
+                <strong className="font-semibold text-[#18181B]">
+                  {log.player_name}
+                </strong>
+                {log.player_id ? ` [ID: ${log.player_id}]` : ""}
+              </span>
+            )}
+            {log.target_name && (
+              <span>
+                เป้าหมาย:{" "}
+                <strong className="font-semibold text-[#18181B]">
+                  {log.target_name}
+                </strong>
+              </span>
+            )}
+            {log.player_license && (
+              <span className="font-mono text-[10.5px] text-[#A1A1AA]">
+                {log.player_license}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0 text-right">
+          <p className="text-[11px] font-medium text-[#52525B]">
+            {formatRelativeTimeTh(log.created_at)}
+          </p>
+          <p className="mt-0.5 font-mono text-[10px] text-[#A1A1AA]">
+            {formatDateTimeTh(log.created_at)}
+          </p>
+        </div>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-[#F4F4F5] bg-[#FAFAFB] px-10 py-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-3 text-[11px] text-[#52525B]">
+              <span>
+                <strong>Server:</strong> {log.server_name}
+              </span>
+              {log.player_license && (
+                <button
+                  type="button"
+                  onClick={() => onCopy(log.player_license!, "License")}
+                  className="inline-flex items-center gap-1 font-mono text-[#007AFF] hover:underline cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" /> {log.player_license}
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => onCopy(JSON.stringify(log, null, 2), "JSON Log")}
+              className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] cursor-pointer"
+            >
+              <Copy className="h-3 w-3" /> คัดลอก JSON
+            </button>
+          </div>
+          <pre className="max-h-60 overflow-auto rounded-[10px] bg-[#18181B] p-3 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
+            {JSON.stringify(log.metadata ?? {}, null, 2)}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function FiveMLogsPage() {
   const { user } = useApp();
   const { pushToast } = useToast();
 
-  const [category, setCategory] = useState("");
-  const [level, setLevel] = useState("");
-  const [timeframe, setTimeframe] = useState<FiveMLogTimeframe>("7d");
-  const [q, setQ] = useState("");
-  const [liveMode, setLiveMode] = useState(true);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [guideOpen, setGuideOpen] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const canManageChannels =
+    user?.role === "super_admin" || user?.role === "developer";
 
-  const cacheKey = `fivem-logs:${category}:${level}:${timeframe}`;
-  const [logs, setLogs] = useState<FiveMLogRow[]>(
-    () => getCached<FiveMLogRow[]>(cacheKey) ?? [],
+  // 3-Level Drill-Down Navigation State
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [selectedPlayerKey, setSelectedPlayerKey] = useState<string | null>(null);
+  const [channelViewTab, setChannelViewTab] = useState<"players" | "all">("players");
+
+  // Data state (SWR cached)
+  const [channels, setChannels] = useState<FiveMLogChannel[]>(
+    () => getCached<FiveMLogChannel[]>("fivem-channels") ?? [],
   );
-  const [loading, setLoading] = useState(() => !getCached(cacheKey));
+  const [logs, setLogs] = useState<FiveMLogRow[]>(
+    () => getCached<FiveMLogRow[]>("fivem-logs:all") ?? [],
+  );
+  const [loading, setLoading] = useState(
+    () => !getCached("fivem-channels") || !getCached("fivem-logs:all"),
+  );
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(
-    async (force = false) => {
-      if (force) invalidateCache("fivem-logs:");
-      if (!getCached(cacheKey)) setLoading(true);
-      setError(null);
-      try {
-        const rows = await fetchWithSWR(
-          cacheKey,
-          () =>
-            fetchFiveMLogs({
-              category,
-              level,
-              timeframe,
-              limit: 300,
-            }),
+  // Filters
+  const [q, setQ] = useState("");
+  const [level, setLevel] = useState("");
+  const [timeframe, setTimeframe] = useState<FiveMLogTimeframe>("all");
+  const [liveMode, setLiveMode] = useState(true);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  // Modals
+  const [createOpen, setCreateOpen] = useState(false);
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newSlug, setNewSlug] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [newColor, setNewColor] = useState(CHANNEL_COLOR_SWATCHES[0]);
+  const [creating, setCreating] = useState(false);
+
+  const loadAll = useCallback(async (force = false) => {
+    if (force) {
+      invalidateCache("fivem-channels");
+      invalidateCache("fivem-logs:");
+    }
+    if (!getCached("fivem-channels")) setLoading(true);
+    setError(null);
+    try {
+      const [chs, allLogs] = await Promise.all([
+        fetchWithSWR("fivem-channels", fetchFiveMLogChannels, force ? 0 : 15_000),
+        fetchWithSWR(
+          "fivem-logs:all",
+          () => fetchFiveMLogs({ timeframe: "all", limit: 600 }),
           force ? 0 : 10_000,
-        );
-        setLogs(rows);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "โหลด FiveM Logs ไม่สำเร็จ");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [cacheKey, category, level, timeframe],
-  );
+        ),
+      ]);
+      setChannels(chs);
+      setLogs(allLogs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "โหลด FiveM Logs ไม่สำเร็จ");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    void load(false);
-  }, [load]);
+    void loadAll(false);
+  }, [loadAll]);
 
-  // Realtime live log streaming
+  // Realtime live stream for new logs & channels
   useEffect(() => {
     if (!liveMode || !user) return;
     const sb = getSupabase();
     const channel = sb
-      .channel("desktop-fivem-logs-live")
+      .channel("desktop-fivem-logs-cards-live")
       .on(
         "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "fivem_logs",
-        },
+        { event: "INSERT", schema: "public", table: "fivem_logs" },
         (payload) => {
           const row = payload.new as FiveMLogRow;
           if (!row?.id) return;
-          if (category && row.category !== category) return;
-          if (level && row.level !== level) return;
           setLogs((prev) => {
             if (prev.some((x) => x.id === row.id)) return prev;
-            return [row, ...prev].slice(0, 400);
+            return [row, ...prev].slice(0, 800);
           });
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "fivem_log_channels" },
+        () => {
+          void loadAll(true);
         },
       )
       .subscribe();
@@ -138,100 +303,216 @@ export function FiveMLogsPage() {
     return () => {
       void sb.removeChannel(channel);
     };
-  }, [liveMode, user, category, level]);
+  }, [liveMode, user, loadAll]);
 
-  // Instant <1ms client-side search across all log fields
-  const filteredLogs = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    if (!needle) return logs;
+  const selectedChannel = useMemo(
+    () => channels.find((c) => c.id === selectedChannelId) ?? null,
+    [channels, selectedChannelId],
+  );
+
+  // Level 1: Card summaries
+  const cardSummaries = useMemo(
+    () => buildChannelCardSummaries(channels, logs),
+    [channels, logs],
+  );
+
+  // Logs belonging to selected channel (Level 2 & 3)
+  const channelLogs = useMemo(() => {
+    if (!selectedChannel) return [];
+    const now = Date.now();
+    const cutoff =
+      timeframe === "today"
+        ? new Date(
+            new Date().getFullYear(),
+            new Date().getMonth(),
+            new Date().getDate(),
+          ).getTime()
+        : timeframe === "7d"
+          ? now - 7 * 24 * 60 * 60 * 1000
+          : timeframe === "30d"
+            ? now - 30 * 24 * 60 * 60 * 1000
+            : null;
+
     return logs.filter((l) => {
-      return (
+      const belongs =
+        l.channel_id === selectedChannel.id ||
+        (!l.channel_id &&
+          l.category.toLowerCase() === selectedChannel.slug.toLowerCase());
+      if (!belongs) return false;
+      if (level && l.level !== level) return false;
+      if (cutoff !== null && new Date(l.created_at).getTime() < cutoff) {
+        return false;
+      }
+      return true;
+    });
+  }, [logs, selectedChannel, timeframe, level]);
+
+  // Level 2: Player list inside selected channel
+  const channelPlayers = useMemo(() => {
+    const all = groupChannelLogsByPlayer(channelLogs);
+    const needle = q.trim().toLowerCase();
+    if (!needle) return all;
+    return all.filter(
+      (p) =>
+        p.playerName.toLowerCase().includes(needle) ||
+        (p.playerId?.toLowerCase().includes(needle) ?? false) ||
+        (p.playerLicense?.toLowerCase().includes(needle) ?? false) ||
+        p.latestMessage.toLowerCase().includes(needle),
+    );
+  }, [channelLogs, q]);
+
+  const selectedPlayer = useMemo(
+    () =>
+      channelPlayers.find((p) => p.playerKey === selectedPlayerKey) ??
+      groupChannelLogsByPlayer(channelLogs).find(
+        (p) => p.playerKey === selectedPlayerKey,
+      ) ??
+      null,
+    [channelPlayers, channelLogs, selectedPlayerKey],
+  );
+
+  // Level 3: Logs for selected player (or all channel logs)
+  const visibleLogs = useMemo(() => {
+    let list = channelLogs;
+    if (selectedPlayerKey) {
+      list = list.filter(
+        (l) => (l.player_name?.trim() || "System").toLowerCase() === selectedPlayerKey,
+      );
+    }
+    const needle = q.trim().toLowerCase();
+    if (!needle) return list;
+    return list.filter(
+      (l) =>
         l.message.toLowerCase().includes(needle) ||
         l.action.toLowerCase().includes(needle) ||
-        l.category.toLowerCase().includes(needle) ||
         (l.player_name?.toLowerCase().includes(needle) ?? false) ||
-        (l.player_id?.toLowerCase().includes(needle) ?? false) ||
         (l.player_license?.toLowerCase().includes(needle) ?? false) ||
         (l.target_name?.toLowerCase().includes(needle) ?? false) ||
-        (l.resource_name?.toLowerCase().includes(needle) ?? false)
-      );
-    });
-  }, [logs, q]);
-
-  const counts = useMemo(() => {
-    let info = 0;
-    let warn = 0;
-    let errCrit = 0;
-    for (const l of filteredLogs) {
-      if (l.level === "info") info++;
-      else if (l.level === "warn") warn++;
-      else errCrit++;
-    }
-    return { total: filteredLogs.length, info, warn, errCrit };
-  }, [filteredLogs]);
-
-  const handleTestLog = async () => {
-    if (!user) return;
-    setTesting(true);
-    try {
-      await sendTestFiveMLog(user);
-      pushToast({
-        variant: "success",
-        title: "ส่ง Log ทดสอบแล้ว",
-        description: "หากเปิดโหมด LIVE จะเห็นรายการใหม่เด้งขึ้นด้านบนทันที",
-      });
-      if (!liveMode) void load(true);
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: "ส่ง Log ทดสอบไม่สำเร็จ",
-        description: err instanceof Error ? err.message : undefined,
-      });
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const handlePrune = async () => {
-    if (!window.confirm("ต้องการลบ FiveM Logs ที่เก่ากว่า 30 วันใช่หรือไม่?")) return;
-    try {
-      const deleted = await pruneOldFiveMLogs(30);
-      pushToast({
-        variant: "success",
-        title: `ล้าง Log เก่าออกแล้ว ${deleted} รายการ`,
-      });
-      void load(true);
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: "ล้าง Log ไม่สำเร็จ",
-        description: err instanceof Error ? err.message : undefined,
-      });
-    }
-  };
+        (l.resource_name?.toLowerCase().includes(needle) ?? false),
+    );
+  }, [channelLogs, selectedPlayerKey, q]);
 
   const copyText = (text: string, label: string) => {
     void navigator.clipboard.writeText(text);
     pushToast({ variant: "success", title: `คัดลอก ${label} แล้ว` });
   };
 
-  const canSendTest = user?.role === "super_admin" || user?.role === "developer";
+  const handleCreateChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setCreating(true);
+    try {
+      const created = await createFiveMLogChannel(user, {
+        name: newName,
+        slug: newSlug || newName,
+        description: newDesc,
+        color: newColor,
+      });
+      setChannels((prev) => [...prev, created]);
+      setNewName("");
+      setNewSlug("");
+      setNewDesc("");
+      setCreateOpen(false);
+      pushToast({
+        variant: "success",
+        title: `สร้างห้อง "${created.name}" แล้ว`,
+        description: "กดคัดลอก Webhook URL บนการ์ดไปวางในเซิฟ FiveM ได้ทันที",
+      });
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "สร้างห้อง Log ไม่สำเร็จ",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDeleteChannel = async (ch: FiveMLogChannel) => {
+    if (!window.confirm(`ต้องการลบห้อง Log "${ch.name}" และ Log ทั้งหมดในห้องนี้ใช่หรือไม่?`)) {
+      return;
+    }
+    try {
+      await deleteFiveMLogChannel(ch.id);
+      if (selectedChannelId === ch.id) {
+        setSelectedChannelId(null);
+        setSelectedPlayerKey(null);
+      }
+      pushToast({ variant: "success", title: `ลบห้อง "${ch.name}" แล้ว` });
+      void loadAll(true);
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "ลบไม่สำเร็จ",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleTestChannel = async (ch: FiveMLogChannel) => {
+    if (!user) return;
+    try {
+      await sendTestLogToChannel(user, ch);
+      pushToast({
+        variant: "success",
+        title: `ส่ง Log ทดสอบเข้า "${ch.name}" แล้ว`,
+      });
+      if (!liveMode) void loadAll(true);
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "ส่ง Log ทดสอบไม่สำเร็จ",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
 
   return (
     <div className="space-y-5">
-      {/* Header */}
+      {/* Top Header + Breadcrumb */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[#86868B]">
-              FiveM Server Monitor
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-[#71717A]">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedChannelId(null);
+                setSelectedPlayerKey(null);
+                setQ("");
+              }}
+              className="hover:text-[#18181B] cursor-pointer"
+            >
+              FiveM Logs
+            </button>
+            {selectedChannel && (
+              <>
+                <ChevronRight className="h-3.5 w-3.5" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPlayerKey(null);
+                    setQ("");
+                  }}
+                  className="hover:text-[#18181B] cursor-pointer"
+                >
+                  {selectedChannel.name}
+                </button>
+              </>
+            )}
+            {selectedPlayer && (
+              <>
+                <ChevronRight className="h-3.5 w-3.5" />
+                <span className="font-semibold text-[#18181B]">
+                  {selectedPlayer.playerName}
+                </span>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setLiveMode((p) => !p)}
-              title="เปิด/ปิดการรับ Log แบบเรียลไทม์"
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors cursor-pointer",
+                "ml-2 inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold cursor-pointer",
                 liveMode
                   ? "bg-[#34C759]/15 text-[#15803D]"
                   : "bg-[#F4F4F5] text-[#71717A]",
@@ -246,40 +527,67 @@ export function FiveMLogsPage() {
               {liveMode ? "LIVE" : "PAUSED"}
             </button>
           </div>
+
           <h1 className="mt-1 text-[24px] font-semibold tracking-[-0.03em] text-[#18181B]">
-            FiveM Server Logs
+            {selectedPlayer
+              ? `${selectedPlayer.playerName} · ${selectedChannel?.name}`
+              : selectedChannel
+                ? selectedChannel.name
+                : "FiveM Server Logs"}
           </h1>
           <p className="mt-0.5 text-sm text-[#71717A]">
-            ศูนย์รวม Log ทั้งหมดของเซิฟเวอร์ Sun City RP แยกจากระบบ Feedback แบบเรียลไทม์
+            {selectedPlayer
+              ? `รายการ Log ทั้งหมดของ ${selectedPlayer.playerName} ในหัวข้อ ${selectedChannel?.name}`
+              : selectedChannel
+                ? "เลือกรายชื่อผู้เล่นเพื่อดู Log ทั้งหมดในหัวข้อนี้ หรือคัดลอก Webhook URL ไปใช้แทน Discord ได้ทันที"
+                : "เลือก Card หัวข้อ Log เพื่อดูรายชื่อผู้เล่นทั้งหมด หรือสร้างห้อง Log ใหม่พร้อมลิ้งค์ Webhook แบบ Discord"}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={() => setGuideOpen(true)}>
-            <BookOpen className="h-3.5 w-3.5" />
-            วิธีเชื่อมต่อเซิฟ
-          </Button>
-          {canSendTest && (
+          {selectedChannel && (
             <Button
               variant="secondary"
               size="sm"
-              loading={testing}
-              onClick={() => void handleTestLog()}
+              onClick={() => {
+                if (selectedPlayerKey) {
+                  setSelectedPlayerKey(null);
+                  setQ("");
+                } else {
+                  setSelectedChannelId(null);
+                  setQ("");
+                }
+              }}
             >
-              <FlaskConical className="h-3.5 w-3.5" />
-              ทดสอบส่ง Log
+              <ArrowLeft className="h-3.5 w-3.5" /> ย้อนกลับ
             </Button>
           )}
-          {user?.role === "super_admin" && (
-            <Button variant="ghost" size="sm" onClick={() => void handlePrune()}>
-              <Trash2 className="h-3.5 w-3.5 text-[#71717A]" />
-              ล้างเกิน 30 วัน
+          <Button variant="secondary" size="sm" onClick={() => setPromptOpen(true)}>
+            <Shield className="h-3.5 w-3.5" /> Prompt กัน Dump
+          </Button>
+          {canManageChannels && !selectedChannel && (
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="h-3.5 w-3.5" /> สร้างห้อง Log ใหม่
+            </Button>
+          )}
+          {canManageChannels && selectedChannel && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                copyText(
+                  buildChannelWebhookUrl(selectedChannel.webhook_token),
+                  `Webhook URL (${selectedChannel.name})`,
+                )
+              }
+            >
+              <Link2 className="h-3.5 w-3.5 text-[#007AFF]" /> คัดลอก Webhook URL
             </Button>
           )}
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => void load(true)}
+            onClick={() => void loadAll(true)}
             disabled={loading}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -288,312 +596,531 @@ export function FiveMLogsPage() {
         </div>
       </div>
 
-      {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#71717A]">Log ที่แสดง</span>
-            <Server className="h-4 w-4 text-[#18181B]" />
-          </div>
-          <p className="mt-2 text-[22px] font-semibold leading-none text-[#18181B]">
-            {counts.total}
-          </p>
-        </Card>
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#71717A]">Info</span>
-            <Info className="h-4 w-4 text-[#007AFF]" />
-          </div>
-          <p className="mt-2 text-[22px] font-semibold leading-none text-[#18181B]">
-            {counts.info}
-          </p>
-        </Card>
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#71717A]">Warning</span>
-            <AlertTriangle className="h-4 w-4 text-[#FF9500]" />
-          </div>
-          <p className="mt-2 text-[22px] font-semibold leading-none text-[#18181B]">
-            {counts.warn}
-          </p>
-        </Card>
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#71717A]">Error / Critical</span>
-            <ShieldAlert className="h-4 w-4 text-[#FF3B30]" />
-          </div>
-          <p className="mt-2 text-[22px] font-semibold leading-none text-[#18181B]">
-            {counts.errCrit}
-          </p>
-        </Card>
-      </div>
-
-      {/* Filters Card */}
-      <Card className="p-4 space-y-3">
-        {/* Category Quick Pills */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {FIVEM_LOG_CATEGORIES.map((c) => {
-            const active = category === c.slug;
-            return (
-              <button
-                key={c.slug || "all"}
-                type="button"
-                onClick={() => setCategory(c.slug)}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer",
-                  active
-                    ? "bg-[#18181B] text-white"
-                    : "bg-[#F4F4F5] text-[#52525B] hover:bg-[#E4E4E7] hover:text-[#18181B]",
-                )}
-              >
-                <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: active ? "#FFFFFF" : c.dotColor }}
-                />
-                {c.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Search + Level + Timeframe */}
-        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#86868B]" />
-            <input
-              type="text"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder="ค้นหาชื่อผู้เล่น, Server ID, License, Resource, Action หรือข้อความ..."
-              className="apple-input h-9 w-full pl-9 pr-8 text-xs"
-            />
-            {q && (
-              <button
-                type="button"
-                onClick={() => setQ("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#86868B] hover:bg-[#F5F5F7] cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <AppleSelect
-              size="sm"
-              value={level}
-              onChange={setLevel}
-              menuMinWidth={160}
-              options={[
-                { value: "", label: "ทุกระดับ (Level)" },
-                { value: "info", label: "INFO", dotColor: "#007AFF" },
-                { value: "warn", label: "WARN", dotColor: "#FF9500" },
-                { value: "error", label: "ERROR", dotColor: "#FF3B30" },
-                { value: "critical", label: "CRITICAL", dotColor: "#991B1B" },
-              ]}
-            />
-
-            <div className="inline-flex items-center rounded-[10px] border border-black/[0.06] bg-[#F4F4F5] p-0.5">
-              {TIMEFRAME_OPTIONS.map((opt) => {
-                const active = timeframe === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setTimeframe(opt.value)}
-                    className={cn(
-                      "rounded-[7px] px-2.5 py-1 text-xs font-medium transition-all cursor-pointer",
-                      active
-                        ? "bg-white text-[#18181B] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                        : "text-[#71717A] hover:text-[#18181B]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </Card>
-
       {error && (
         <Card className="border-[#FF3B30]/30 bg-[#FF3B30]/[0.05] p-4 text-xs text-[#D70015]">
           {error}
         </Card>
       )}
 
-      {/* Log Stream Table / List */}
-      {loading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 8 }).map((_, i) => (
-            <Skeleton key={i} className="h-14 rounded-[12px]" />
-          ))}
-        </div>
-      ) : filteredLogs.length === 0 ? (
-        <EmptyState
-          icon={<Radio className="h-6 w-6" />}
-          title="ยังไม่มีข้อมูล FiveM Logs ในช่วงเวลานี้"
-          description="ติดตั้ง resource suncity_logs ในเซิฟเวอร์ FiveM หรือกดปุ่ม ทดสอบส่ง Log ด้านบนเพื่อเริ่มดูข้อมูลแบบเรียลไทม์"
-          action={
-            <Button size="sm" variant="secondary" onClick={() => setGuideOpen(true)}>
-              <BookOpen className="h-3.5 w-3.5" /> เปิดคู่มือเชื่อมต่อเซิฟ FiveM
-            </Button>
-          }
-        />
-      ) : (
-        <Card className="overflow-hidden divide-y divide-[#F4F4F5]">
-          {filteredLogs.map((log) => {
-            const expanded = expandedId === log.id;
-            const lvl = FIVEM_LOG_LEVEL_META[log.level as FiveMLogLevel] ?? FIVEM_LOG_LEVEL_META.info;
-            const catMeta = FIVEM_LOG_CATEGORIES.find((c) => c.slug === log.category);
-
-            return (
-              <div key={log.id} className="perf-card bg-white">
-                <button
-                  type="button"
-                  onClick={() => setExpandedId(expanded ? null : log.id)}
-                  className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-[#FAFAFB] cursor-pointer"
+      {/* ================================================================= */}
+      {/* LEVEL 1: CARDS GRID                                               */}
+      {/* ================================================================= */}
+      {!selectedChannel ? (
+        loading ? (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <Skeleton key={i} className="h-[172px] rounded-[16px]" />
+            ))}
+          </div>
+        ) : cardSummaries.length === 0 ? (
+          <EmptyState
+            icon={<Terminal className="h-6 w-6" />}
+            title="ยังไม่มีห้อง Log"
+            description="กดปุ่ม สร้างห้อง Log ใหม่ เพื่อสร้าง Card และรับลิ้งค์ Webhook แบบ Discord"
+            action={
+              canManageChannels ? (
+                <Button size="sm" onClick={() => setCreateOpen(true)}>
+                  <Plus className="h-4 w-4" /> สร้างห้อง Log ใหม่
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {cardSummaries.map((item) => {
+              const ch = item.channel;
+              return (
+                <Card
+                  key={ch.id}
+                  interactive
+                  onClick={() => {
+                    setSelectedChannelId(ch.id);
+                    setSelectedPlayerKey(null);
+                    setChannelViewTab("players");
+                    setQ("");
+                  }}
+                  className="perf-card flex flex-col justify-between p-5 cursor-pointer"
                 >
-                  <span className="mt-1 text-[#A1A1AA]">
-                    {expanded ? (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    )}
-                  </span>
-
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold tracking-wide",
-                          lvl.bgClass,
-                          lvl.textClass,
-                        )}
-                      >
-                        {lvl.label}
-                      </span>
-                      <span className="inline-flex items-center gap-1 rounded-md bg-[#F4F4F5] px-2 py-0.5 text-[10.5px] font-semibold text-[#3F3F46]">
-                        <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: catMeta?.dotColor ?? "#71717A" }}
-                        />
-                        {catMeta?.label ?? log.category}
-                      </span>
-                      <span className="font-mono text-[11px] font-medium text-[#71717A]">
-                        {log.action}
-                      </span>
-                      {log.resource_name && (
-                        <span className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] text-[#71717A]">
-                          {log.resource_name}
-                        </span>
-                      )}
-                    </div>
-
-                    <p className="text-[13px] font-medium text-[#18181B] break-words">
-                      {log.message}
-                    </p>
-
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#71717A]">
-                      {log.player_name && (
-                        <span>
-                          ผู้เล่น:{" "}
-                          <strong className="font-semibold text-[#18181B]">
-                            {log.player_name}
-                          </strong>
-                          {log.player_id ? ` [ID: ${log.player_id}]` : ""}
-                        </span>
-                      )}
-                      {log.target_name && (
-                        <span>
-                          เป้าหมาย:{" "}
-                          <strong className="font-semibold text-[#18181B]">
-                            {log.target_name}
-                          </strong>
-                          {log.target_id ? ` [ID: ${log.target_id}]` : ""}
-                        </span>
-                      )}
-                      {log.player_license && (
-                        <span className="font-mono text-[10.5px] text-[#A1A1AA]">
-                          {log.player_license}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="shrink-0 text-right">
-                    <p className="text-[11px] font-medium text-[#52525B]">
-                      {formatRelativeTimeTh(log.created_at)}
-                    </p>
-                    <p className="mt-0.5 font-mono text-[10px] text-[#A1A1AA]">
-                      {formatDateTimeTh(log.created_at)}
-                    </p>
-                  </div>
-                </button>
-
-                {expanded && (
-                  <div className="border-t border-[#F4F4F5] bg-[#FAFAFB] px-10 py-3 space-y-2.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap gap-3 text-[11px] text-[#52525B]">
-                        <span>
-                          <strong>Server:</strong> {log.server_name}
-                        </span>
-                        {log.player_license && (
-                          <button
-                            type="button"
-                            onClick={() => copyText(log.player_license!, "License")}
-                            className="inline-flex items-center gap-1 font-mono text-[#007AFF] hover:underline cursor-pointer"
-                          >
-                            <Copy className="h-3 w-3" /> {log.player_license}
-                          </button>
-                        )}
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] text-white font-semibold text-sm"
+                          style={{ backgroundColor: ch.color || "#007AFF" }}
+                        >
+                          <Terminal className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="truncate text-[15px] font-semibold text-[#18181B]">
+                            {ch.name}
+                          </h3>
+                          <p className="font-mono text-[11px] text-[#A1A1AA]">
+                            #{ch.slug}
+                          </p>
+                        </div>
                       </div>
+
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[#A1A1AA]" />
+                    </div>
+
+                    {ch.description && (
+                      <p className="mt-2.5 line-clamp-2 text-xs text-[#71717A]">
+                        {ch.description}
+                      </p>
+                    )}
+
+                    <div className="mt-3.5 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 py-0.5 font-semibold text-[#18181B]">
+                        <Users className="h-3 w-3 text-[#71717A]" />
+                        {item.uniquePlayers} รายชื่อ
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 py-0.5 font-medium text-[#52525B]">
+                        {item.totalLogs} Logs
+                      </span>
+                      {item.latestAt && (
+                        <span className="text-[#A1A1AA]">
+                          ล่าสุด {formatRelativeTimeTh(item.latestAt)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Card Footer: Copy Webhook URL + Test + Delete */}
+                  {canManageChannels && (
+                    <div
+                      className="mt-4 flex items-center justify-between gap-2 border-t border-[#F4F4F5] pt-3"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         onClick={() =>
-                          copyText(JSON.stringify(log, null, 2), "JSON Log")
+                          copyText(
+                            buildChannelWebhookUrl(ch.webhook_token),
+                            `Webhook URL (${ch.name})`,
+                          )
                         }
-                        className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#007AFF]/10 px-2.5 py-1 text-[11px] font-semibold text-[#0066D6] transition-colors hover:bg-[#007AFF]/18 cursor-pointer"
                       >
-                        <Copy className="h-3 w-3" /> คัดลอก JSON
+                        <Link2 className="h-3 w-3" /> คัดลอก Webhook
                       </button>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleTestChannel(ch)}
+                          title="ทดสอบส่ง Log เข้าห้องนี้"
+                          className="rounded-lg p-1.5 text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B] cursor-pointer"
+                        >
+                          <FlaskConical className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteChannel(ch)}
+                          title="ลบห้อง Log"
+                          className="rounded-lg p-1.5 text-[#A1A1AA] hover:bg-[#FF3B30]/10 hover:text-[#FF3B30] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <pre className="max-h-60 overflow-auto rounded-[10px] bg-[#18181B] p-3 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
-                      {JSON.stringify(log.metadata ?? {}, null, 2)}
-                    </pre>
-                  </div>
-                )}
+                  )}
+                </Card>
+              );
+            })}
+          </div>
+        )
+      ) : !selectedPlayerKey ? (
+        /* =============================================================== */
+        /* LEVEL 2: PLAYER LIST INSIDE SELECTED CARD                       */
+        /* =============================================================== */
+        <div className="space-y-4">
+          <Card className="p-3.5 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-[10px] border border-black/[0.06] bg-[#F4F4F5] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setChannelViewTab("players")}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-[7px] px-3 py-1 text-xs font-medium cursor-pointer",
+                    channelViewTab === "players"
+                      ? "bg-white text-[#18181B] shadow-xs"
+                      : "text-[#71717A] hover:text-[#18181B]",
+                  )}
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  รายชื่อทั้งหมด ({channelPlayers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChannelViewTab("all")}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-[7px] px-3 py-1 text-xs font-medium cursor-pointer",
+                    channelViewTab === "all"
+                      ? "bg-white text-[#18181B] shadow-xs"
+                      : "text-[#71717A] hover:text-[#18181B]",
+                  )}
+                >
+                  <ListFilter className="h-3.5 w-3.5" />
+                  Log รวมทั้งหมด ({channelLogs.length})
+                </button>
               </div>
-            );
-          })}
-        </Card>
+
+              <div className="inline-flex rounded-[10px] border border-black/[0.06] bg-[#F4F4F5] p-0.5">
+                {TIMEFRAME_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setTimeframe(opt.value)}
+                    className={cn(
+                      "rounded-[7px] px-2.5 py-1 text-xs font-medium cursor-pointer",
+                      timeframe === opt.value
+                        ? "bg-white text-[#18181B] shadow-xs"
+                        : "text-[#71717A] hover:text-[#18181B]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="relative w-full lg:w-72">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#86868B]" />
+              <input
+                type="text"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="ค้นหาชื่อผู้เล่น, ID, License..."
+                className="apple-input h-9 w-full pl-8 pr-7 text-xs"
+              />
+              {q && (
+                <button
+                  type="button"
+                  onClick={() => setQ("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#86868B] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </Card>
+
+          {channelViewTab === "players" ? (
+            channelPlayers.length === 0 ? (
+              <EmptyState
+                icon={<Radio className="h-6 w-6" />}
+                title={`ยังไม่มี Log ในห้อง "${selectedChannel.name}"`}
+                description="คัดลอก Webhook URL ไปวางแทนลิ้งค์ Discord ในเซิฟ FiveM หรือกดปุ่มทดสอบส่ง Log"
+                action={
+                  canManageChannels ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleTestChannel(selectedChannel)}
+                    >
+                      <FlaskConical className="h-3.5 w-3.5" /> ทดสอบส่ง Log เข้าห้องนี้
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <Card className="overflow-hidden divide-y divide-[#F4F4F5]">
+                {channelPlayers.map((p) => (
+                  <button
+                    key={p.playerKey}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPlayerKey(p.playerKey);
+                      setQ("");
+                    }}
+                    className="perf-card flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-[#FAFAFB] cursor-pointer"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+                        style={{ backgroundColor: selectedChannel.color || "#007AFF" }}
+                      >
+                        {(p.playerName[0] || "?").toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="truncate text-[13.5px] font-semibold text-[#18181B]">
+                            {p.playerName}
+                          </p>
+                          {p.playerId && (
+                            <span className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#52525B]">
+                              ID: {p.playerId}
+                            </span>
+                          )}
+                          {p.playerLicense && (
+                            <span className="hidden sm:inline font-mono text-[10.5px] text-[#A1A1AA]">
+                              {p.playerLicense}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-[#71717A]">
+                          {p.latestMessage}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-3">
+                      <div className="text-right">
+                        <span className="inline-flex rounded-full bg-[#18181B] px-2.5 py-0.5 text-[11px] font-semibold text-white">
+                          {p.logCount} Logs
+                        </span>
+                        <p className="mt-0.5 text-[10.5px] text-[#A1A1AA]">
+                          {formatRelativeTimeTh(p.latestAt)}
+                        </p>
+                      </div>
+                      <ChevronRight className="h-4 w-4 text-[#A1A1AA]" />
+                    </div>
+                  </button>
+                ))}
+              </Card>
+            )
+          ) : visibleLogs.length === 0 ? (
+            <EmptyState
+              icon={<Radio className="h-6 w-6" />}
+              title="ไม่พบ Log ที่ตรงกับเงื่อนไข"
+            />
+          ) : (
+            <Card className="overflow-hidden divide-y divide-[#F4F4F5]">
+              {visibleLogs.map((log) => (
+                <LogEntryCard
+                  key={log.id}
+                  log={log}
+                  expanded={expandedId === log.id}
+                  onToggle={() =>
+                    setExpandedId(expandedId === log.id ? null : log.id)
+                  }
+                  onCopy={copyText}
+                />
+              ))}
+            </Card>
+          )}
+        </div>
+      ) : (
+        /* =============================================================== */
+        /* LEVEL 3: FULL LOGS OF SELECTED PLAYER INSIDE SELECTED CARD      */
+        /* =============================================================== */
+        <div className="space-y-4">
+          {selectedPlayer && (
+            <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="flex items-center gap-3">
+                <div
+                  className="flex h-10 w-10 items-center justify-center rounded-full text-sm font-bold text-white"
+                  style={{ backgroundColor: selectedChannel.color || "#007AFF" }}
+                >
+                  <User className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <p className="text-[15px] font-semibold text-[#18181B]">
+                    {selectedPlayer.playerName}
+                    {selectedPlayer.playerId ? (
+                      <span className="ml-2 font-mono text-xs font-normal text-[#71717A]">
+                        ID: {selectedPlayer.playerId}
+                      </span>
+                    ) : null}
+                  </p>
+                  {selectedPlayer.playerLicense && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyText(selectedPlayer.playerLicense!, "License")
+                      }
+                      className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-[#007AFF] hover:underline cursor-pointer"
+                    >
+                      <Copy className="h-3 w-3" /> {selectedPlayer.playerLicense}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <span className="rounded-full bg-[#F4F4F5] px-3 py-1 text-xs font-semibold text-[#18181B]">
+                ทั้งหมด {visibleLogs.length} รายการใน {selectedChannel.name}
+              </span>
+            </Card>
+          )}
+
+          <Card className="p-3.5 flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#86868B]" />
+              <input
+                type="text"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="ค้นหาข้อความ, Action, Resource, เป้าหมาย..."
+                className="apple-input h-9 w-full pl-8 pr-7 text-xs"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <AppleSelect
+                size="sm"
+                value={level}
+                onChange={setLevel}
+                menuMinWidth={150}
+                options={[
+                  { value: "", label: "ทุกระดับ" },
+                  { value: "info", label: "INFO", dotColor: "#007AFF" },
+                  { value: "warn", label: "WARN", dotColor: "#FF9500" },
+                  { value: "error", label: "ERROR", dotColor: "#FF3B30" },
+                  { value: "critical", label: "CRITICAL", dotColor: "#991B1B" },
+                ]}
+              />
+
+              <div className="inline-flex rounded-[10px] border border-black/[0.06] bg-[#F4F4F5] p-0.5">
+                {TIMEFRAME_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setTimeframe(opt.value)}
+                    className={cn(
+                      "rounded-[7px] px-2.5 py-1 text-xs font-medium cursor-pointer",
+                      timeframe === opt.value
+                        ? "bg-white text-[#18181B] shadow-xs"
+                        : "text-[#71717A] hover:text-[#18181B]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </Card>
+
+          {visibleLogs.length === 0 ? (
+            <EmptyState
+              icon={<Radio className="h-6 w-6" />}
+              title="ไม่พบ Log ของผู้เล่นนี้ในช่วงเวลาที่เลือก"
+            />
+          ) : (
+            <Card className="overflow-hidden divide-y divide-[#F4F4F5]">
+              {visibleLogs.map((log) => (
+                <LogEntryCard
+                  key={log.id}
+                  log={log}
+                  expanded={expandedId === log.id}
+                  onToggle={() =>
+                    setExpandedId(expandedId === log.id ? null : log.id)
+                  }
+                  onCopy={copyText}
+                />
+              ))}
+            </Card>
+          )}
+        </div>
       )}
 
-      {/* Setup Guide Modal */}
+      {/* Create Log Card Modal */}
       <Modal
-        open={guideOpen}
-        onClose={() => setGuideOpen(false)}
-        title="วิธีเชื่อมต่อ FiveM Server → Sun City Logs"
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="สร้างห้อง Log ใหม่ (พร้อมลิ้งค์ Webhook)"
+      >
+        <form onSubmit={handleCreateChannel} className="space-y-3.5">
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-[#18181B]">
+              ชื่อห้อง Log (แสดงบน Card) *
+            </label>
+            <input
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="เช่น เข้า-ออกเซิฟ, เปิดกาชา, ซื้อขายรถ"
+              className="apple-input h-10 w-full px-3 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-[#18181B]">
+              รหัส Slug (ภาษาอังกฤษ) *
+            </label>
+            <input
+              type="text"
+              required
+              value={newSlug}
+              onChange={(e) => setNewSlug(e.target.value)}
+              placeholder="เช่น gacha, vehicle-shop, gang-war"
+              className="apple-input h-10 w-full px-3 font-mono text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-[#18181B]">
+              คำอธิบาย (ไม่บังคับ)
+            </label>
+            <input
+              type="text"
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+              placeholder="สรุปว่าห้องนี้เก็บ Log อะไรบ้าง"
+              className="apple-input h-10 w-full px-3 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[#18181B]">
+              สีประจำ Card
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {CHANNEL_COLOR_SWATCHES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setNewColor(c)}
+                  className={cn(
+                    "h-7 w-7 rounded-full transition-transform cursor-pointer",
+                    newColor === c
+                      ? "scale-110 ring-2 ring-[#18181B] ring-offset-2"
+                      : "opacity-80 hover:opacity-100",
+                  )}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setCreateOpen(false)}
+            >
+              ยกเลิก
+            </Button>
+            <Button type="submit" size="sm" loading={creating}>
+              <FolderPlus className="h-3.5 w-3.5" /> สร้างห้อง Log
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Anti-Dump FiveM Prompt Modal */}
+      <Modal
+        open={promptOpen}
+        onClose={() => setPromptOpen(false)}
+        title="Prompt แก้สคริปต์ Log FiveM + กัน Dump 100%"
       >
         <div className="space-y-3 text-xs text-[#3F3F46]">
           <p>
-            ก๊อปปี้โฟลเดอร์ <code className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono">fivem/suncity_logs</code>{" "}
-            ไปวางในโฟลเดอร์ resources ของเซิฟ FiveM แล้วเพิ่มค่าคอนฟิกใน{" "}
-            <code className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono">server.cfg</code>:
+            ก๊อปปี้ Prompt นี้ไปสั่งแก้สคริปต์ FiveM ตัวเดิมให้เปลี่ยนมาใช้ลิ้งค์{" "}
+            <strong>Sun City Webhook</strong> พร้อมป้องกันการ Dump ฝั่ง Client 100%:
           </p>
-          <pre className="max-h-64 overflow-auto rounded-[12px] bg-[#18181B] p-3 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
-            {LUA_SNIPPET}
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-[12px] bg-[#18181B] p-3.5 font-mono text-[11px] leading-relaxed text-[#E4E4E7]">
+            {ANTI_DUMP_PROMPT}
           </pre>
           <div className="flex justify-end gap-2 pt-1">
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => copyText(LUA_SNIPPET, "โค้ด Lua")}
+              onClick={() => copyText(ANTI_DUMP_PROMPT, "Prompt กัน Dump")}
             >
-              <Copy className="h-3.5 w-3.5" /> คัดลอกโค้ด
+              <Copy className="h-3.5 w-3.5" /> คัดลอก Prompt
             </Button>
-            <Button size="sm" onClick={() => setGuideOpen(false)}>
+            <Button size="sm" onClick={() => setPromptOpen(false)}>
               ปิดหน้าต่าง
             </Button>
           </div>

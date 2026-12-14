@@ -133,8 +133,38 @@ function LogPlayer(src, category, action, message, metadata, level)
     })
 end
 
+--- ส่ง Discord-style payload ไปยัง Webhook URL ของห้องที่ตั้งค่าไว้ใน server.cfg
+--- ตัวอย่างใน server.cfg (ใช้ set เท่านั้น ห้ามใช้ setr เพื่อกัน Dump 100%):
+---   set suncity_wh_connection "https://<PROJECT_REF>.supabase.co/functions/v1/fivem-log-ingest?token=xxxx"
+---   set suncity_wh_economy    "https://<PROJECT_REF>.supabase.co/functions/v1/fivem-log-ingest?token=yyyy"
+function SendWebhook(channelSlug, payload)
+    if type(channelSlug) ~= 'string' or channelSlug == '' then return false end
+    local webhookUrl = GetConvar('suncity_wh_' .. channelSlug:lower(), '')
+    if not webhookUrl or webhookUrl == '' then
+        if Config.Debug then
+            print(('^3[suncity_logs] Missing convar suncity_wh_%s in server.cfg^0'):format(channelSlug:lower()))
+        end
+        return false
+    end
+
+    local body = type(payload) == 'string' and payload or json.encode(payload)
+    PerformHttpRequest(
+        webhookUrl,
+        function(statusCode)
+            if statusCode < 200 or statusCode >= 300 then
+                print(('^1[suncity_logs] SendWebhook(%s) failed HTTP %s^0'):format(channelSlug, tostring(statusCode)))
+            end
+        end,
+        'POST',
+        body,
+        { ['Content-Type'] = 'application/json' }
+    )
+    return true
+end
+
 exports('Log', Log)
 exports('LogPlayer', LogPlayer)
+exports('SendWebhook', SendWebhook)
 exports('Flush', Flush)
 
 -- Background batch flush loop (non-blocking)
