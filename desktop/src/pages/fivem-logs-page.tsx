@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Link2,
   ListFilter,
+  MapPin,
   Plus,
   Radio,
   RefreshCw,
@@ -69,13 +70,17 @@ const META_LABELS: Record<string, string> = {
   item: "ไอเทม",
   count: "จำนวน",
   weapon: "อาวุธ",
-  distance: "ระยะห่าง",
+  distance: "ระยะห่าง (เมตร)",
   reason: "เหตุผล",
-  coords: "พิกัด",
+  coords: "จุดเกิดเหตุ (พิกัด)",
+  target_coords: "พิกัดเป้าหมาย",
   zone: "พื้นที่",
   plate: "ทะเบียนรถ",
   model: "รุ่นรถ",
   job: "อาชีพ",
+  health: "เลือด (HP)",
+  armor: "เกราะ (Armor)",
+  ping: "Ping (ms)",
   source: "แหล่งที่มา",
   footer: "สคริปต์ / Footer",
   username: "ชื่อผู้ส่ง Webhook",
@@ -90,6 +95,8 @@ const HIDDEN_META_KEYS = new Set([
   "identifiers",
   "image_url",
   "thumbnail_url",
+  "tp_cmd",
+  "coords",
 ]);
 
 function formatExactTimeTh(iso: string): string {
@@ -136,6 +143,8 @@ function LogEntryCard({
       : typeof meta.thumbnail_url === "string" && meta.thumbnail_url
         ? meta.thumbnail_url
         : null;
+  const coordsStr = typeof meta.coords === "string" && meta.coords ? meta.coords : null;
+  const tpCmdStr = typeof meta.tp_cmd === "string" && meta.tp_cmd ? meta.tp_cmd : null;
 
   // Build extra human-readable metadata pairs (excluding internal/duplicate keys)
   const extraMetaRows = Object.entries(meta)
@@ -325,6 +334,38 @@ function LogEntryCard({
                 </p>
               </div>
             </div>
+
+            {coordsStr && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#007AFF]/20 bg-[#007AFF]/[0.05] px-3 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <MapPin className="h-3.5 w-3.5 shrink-0 text-[#007AFF]" />
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-medium text-[#0066D6]">จุดเกิดเหตุ (พิกัด)</p>
+                    <p className="truncate font-mono text-[11.5px] font-semibold text-[#18181B]">
+                      {coordsStr}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onCopy(coordsStr, "พิกัด")}
+                    className="inline-flex items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-[10.5px] font-medium text-[#18181B] hover:bg-[#F4F4F5] cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" /> คัดลอกพิกัด
+                  </button>
+                  {tpCmdStr && (
+                    <button
+                      type="button"
+                      onClick={() => onCopy(tpCmdStr, "คำสั่งวาร์ป")}
+                      className="inline-flex items-center gap-1 rounded-md bg-[#007AFF] px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-[#0066D6] cursor-pointer"
+                    >
+                      <MapPin className="h-3 w-3" /> คัดลอก {tpCmdStr}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {identifierEntries.length > 0 && (
               <div className="flex flex-wrap gap-1.5 pt-1">

@@ -85,6 +85,43 @@ function Flush()
     )
 end
 
+local function extractPlayerTelemetry(src)
+    if not src or tonumber(src) == nil or tonumber(src) <= 0 then
+        return nil
+    end
+    local ped = GetPlayerPed(src)
+    if not ped or ped == 0 then return nil end
+
+    local c = GetEntityCoords(ped)
+    local x = tonumber(string.format('%.2f', c.x))
+    local y = tonumber(string.format('%.2f', c.y))
+    local z = tonumber(string.format('%.2f', c.z))
+    local heading = tonumber(string.format('%.1f', GetEntityHeading(ped)))
+    local health = GetEntityHealth(ped)
+    local armor = GetPedArmour(ped)
+    local ping = GetPlayerPing(src)
+
+    local veh = GetVehiclePedIsIn(ped, false)
+    local plate = nil
+    if veh and veh ~= 0 then
+        plate = GetVehicleNumberPlateText(veh)
+    end
+
+    return {
+        coords = ('vector3(%.2f, %.2f, %.2f)'):format(x, y, z),
+        tp_cmd = ('/tp %.2f %.2f %.2f'):format(x, y, z),
+        x = x,
+        y = y,
+        z = z,
+        heading = heading,
+        health = health,
+        armor = armor,
+        ping = ping,
+        plate = plate,
+        raw_vec = c,
+    }
+end
+
 --- ส่ง Log จากสคริปต์ใดก็ได้ในเซิฟเวอร์
 --- @param data table { category, level, action, message, source, target, player_name, player_id, player_license, target_name, target_id, resource_name, metadata }
 function Log(data)
@@ -92,6 +129,8 @@ function Log(data)
 
     local pName, pId, pLicense, pIds = extractPlayerInfo(data.source)
     local tName, tId = extractPlayerInfo(data.target)
+    local pTel = extractPlayerTelemetry(data.source)
+    local tTel = extractPlayerTelemetry(data.target)
 
     local meta = {}
     if type(data.metadata) == 'table' then
@@ -101,6 +140,20 @@ function Log(data)
     end
     if pIds and next(pIds) ~= nil and meta.identifiers == nil then
         meta.identifiers = pIds
+    end
+    if pTel then
+        if meta.coords == nil then meta.coords = pTel.coords end
+        if meta.tp_cmd == nil then meta.tp_cmd = pTel.tp_cmd end
+        if meta.health == nil then meta.health = pTel.health end
+        if meta.armor == nil then meta.armor = pTel.armor end
+        if meta.ping == nil then meta.ping = pTel.ping end
+        if pTel.plate and meta.plate == nil then meta.plate = pTel.plate end
+    end
+    if tTel then
+        if meta.target_coords == nil then meta.target_coords = tTel.coords end
+        if pTel and pTel.raw_vec and tTel.raw_vec and meta.distance == nil then
+            meta.distance = tonumber(string.format('%.1f', #(pTel.raw_vec - tTel.raw_vec)))
+        end
     end
 
     local invoking = GetInvokingResource() or GetCurrentResourceName()

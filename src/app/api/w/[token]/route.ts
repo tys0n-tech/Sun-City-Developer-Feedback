@@ -185,6 +185,17 @@ function parseIncomingItem(
     const imageUrl = sanitizeStr(embed?.image?.url, 1000);
     const thumbnailUrl = sanitizeStr(embed?.thumbnail?.url, 1000);
 
+    // Auto-extract coordinates (vector3(x, y, z) or x, y, z) from embed text/fields
+    let coords: string | null = null;
+    let tpCmd: string | null = null;
+    const vecMatch = fullText.match(
+      /vector3\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)/i,
+    );
+    if (vecMatch) {
+      coords = `vector3(${vecMatch[1]}, ${vecMatch[2]}, ${vecMatch[3]})`;
+      tpCmd = `/tp ${vecMatch[1]} ${vecMatch[2]} ${vecMatch[3]}`;
+    }
+
     const row: Record<string, unknown> = {
       channel_id: channel.id,
       category: channel.slug,
@@ -206,6 +217,8 @@ function parseIncomingItem(
         embed_color: embed?.color ?? null,
         image_url: imageUrl,
         thumbnail_url: thumbnailUrl,
+        coords,
+        tp_cmd: tpCmd,
         identifiers,
         fields,
         footer: embed?.footer?.text ?? null,
